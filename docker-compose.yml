@@ -4,6 +4,8 @@ services:
     container_name: rag_redis_stack
     ports:
       - "127.0.0.1:6379:6379"
+    environment:
+      REDIS_ARGS: '--save "" --appendonly no'
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -17,14 +19,11 @@ services:
         reservations:
           cpus: "2.0"
           memory: 2g
-    command: >
-      redis-stack-server
-      --save ""
-      --appendonly no
 
   postgres:
     image: pgvector/pgvector:0.8.0-pg17
     container_name: rag_postgres
+    shm_size: 1g
     environment:
       POSTGRES_DB: ragdb
       POSTGRES_USER: postgres

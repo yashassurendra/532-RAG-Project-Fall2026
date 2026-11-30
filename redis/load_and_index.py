@@ -1,3 +1,10 @@
+"""
+Schema creation and bulk loader for Redis Stack.
+Creates an HNSW vector + metadata HASH index, pipelines all passage embeddings
+and metadata into Redis, waits for background HNSW indexing to complete,
+and logs build time, RAM, and active CPU% to results/.
+"""
+
 import sys
 from pathlib import Path
 import time
@@ -5,13 +12,15 @@ import pandas as pd
 from redis.commands.search.field import TagField, NumericField, VectorField
 from redis.commands.search.index_definition import IndexDefinition, IndexType
 
-# Ensure local redis_config is imported cleanly
+# Ensure local redis_config is imported cleanly regardless of working directory
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from redis_config import (
     DATASET_SUFFIX,
     RESULTS_DIR,
     INDEX_NAME,
     DOC_PREFIX,
+    VECTOR_FIELD,
+    DEFAULT_EF_RUNTIME,
     get_redis_client,
     load_artifacts,
     get_docker_and_redis_stats,
@@ -22,6 +31,7 @@ BATCH_SIZE = 2000
 
 
 def create_schema(r, dim: int = 384):
+    """Drop any existing index/docs and create the HNSW + metadata HASH schema."""
     try:
         r.ft(INDEX_NAME).dropindex(delete_documents=True)
     except Exception:
@@ -38,7 +48,7 @@ def create_schema(r, dim: int = 384):
         TagField("sel_10pct"),
         TagField("sel_1pct"),
         VectorField(
-            "embedding",
+            VECTOR_FIELD,
             "HNSW",
             {
                 "TYPE": "FLOAT32",
@@ -46,7 +56,7 @@ def create_schema(r, dim: int = 384):
                 "DISTANCE_METRIC": "IP",
                 "M": 16,
                 "EF_CONSTRUCTION": 200,
-                "EF_RUNTIME": 50,
+                "EF_RUNTIME": DEFAULT_EF_RUNTIME,
             },
         ),
     )
@@ -80,14 +90,18 @@ def main():
                 "sel_50pct": "1" if row["sel_50pct"] else "0",
                 "sel_10pct": "1" if row["sel_10pct"] else "0",
                 "sel_1pct": "1" if row["sel_1pct"] else "0",
-                "embedding": p_vecs[i].tobytes(),
+                VECTOR_FIELD: p_vecs[i].tobytes(),
             },
         )
         if (i + 1) % BATCH_SIZE == 0 or (i + 1) == len(meta):
             pipe.execute()
 
     # Wait until background HNSW indexing finishes
-    while int(r.ft(INDEX_NAME).info().get("indexing", 0)) == 1:
+    while True:
+        info = r.ft(INDEX_NAME).info()
+        indexing_flag = info.get("indexing", info.get(b"indexing", 0))
+        if int(indexing_flag) == 0:
+            break
         time.sleep(0.05)
 
     build_time_s = time.perf_counter() - t0

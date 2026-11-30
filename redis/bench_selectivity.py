@@ -1,116 +1,151 @@
-import sys
-from pathlib import Path
+"""
+Final Selectivity Benchmark for Redis Stack.
+Compares Pre-Filtering (RediSearch native hybrid KNN) vs. Post-Filtering
+(unfiltered over-retrieval + client-side metadata filtering) across
+100% (unfiltered), 50%, 10%, and 1% selectivity over 3 trials.
+"""
+
 import time
 import numpy as np
 import pandas as pd
 from redis.commands.search.query import Query
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 from redis_config import (
     DATASET_SUFFIX,
     RESULTS_DIR,
     INDEX_NAME,
+    VECTOR_FIELD,
     K,
+    DEFAULT_EF_RUNTIME,
+    NUM_TRIALS,
     get_redis_client,
     load_artifacts,
     load_ground_truth,
+    parse_doc_id,
     compute_recall_at_k,
-    get_docker_and_redis_stats,
-    get_redis_stats,
+    get_redis_cpu_seconds,
+    get_memory_stats,
+    summarize_trials,
 )
 
+# Number of candidates fetched in post-filtering before applying the metadata mask
+POSTFILTER_K_OVER = 100
 
-def run_filter_level(r, q_vecs: np.ndarray, filter_name: str):
-    filter_expr = "*" if filter_name == "unfiltered" else f"@sel_{filter_name}:{{1}}"
-    q_str = f"({filter_expr})=>[KNN {K} @embedding $vec AS score]"
+FILTERS = [
+    ("unfiltered", "*", None),
+    ("50pct", "(@sel_50pct:{1})", "sel_50pct"),
+    ("10pct", "(@sel_10pct:{1})", "sel_10pct"),
+    ("1pct", "(@sel_1pct:{1})", "sel_1pct"),
+]
 
-    # Warm-up (5 queries)
-    for qv in q_vecs[:5]:
-        q = Query(q_str).sort_by("score", asc=True).return_fields("row_idx", "score").paging(0, K).dialect(2)
-        r.ft(INDEX_NAME).search(q, query_params={"vec": qv.tobytes()})
+
+def run_prefilter(r, q_vecs, filter_expr: str):
+    """Run RediSearch native hybrid pre-filtered KNN for all queries."""
+    query_str = f"{filter_expr}=>[KNN {K} @{VECTOR_FIELD} $vec EF_RUNTIME {DEFAULT_EF_RUNTIME} AS score]"
+    q = Query(query_str).return_fields("score").sort_by("score").paging(0, K).dialect(2)
 
     latencies_ms = []
-    retrieved_ids = np.full((len(q_vecs), K), -1, dtype=np.int64)
+    retrieved = np.full((len(q_vecs), K), -1, dtype=np.int64)
 
-    # Snapshot exact Redis server CPU seconds right BEFORE the timed query loop
-    _, _, cpu_before_s = get_redis_stats(r)
-    t_start = time.perf_counter()
-
-    for qi, qv in enumerate(q_vecs):
-        q = Query(q_str).sort_by("score", asc=True).return_fields("row_idx", "score").paging(0, K).dialect(2)
+    for i, vec in enumerate(q_vecs):
         t0 = time.perf_counter()
-        res = r.ft(INDEX_NAME).search(q, query_params={"vec": qv.tobytes()})
+        res = r.ft(INDEX_NAME).search(q, query_params={"vec": vec.tobytes()})
         latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        for j, doc in enumerate(res.docs[:K]):
+            retrieved[i, j] = parse_doc_id(doc.id)
 
-        for rank, doc in enumerate(res.docs[:K]):
-            retrieved_ids[qi, rank] = int(doc.row_idx)
+    return np.array(latencies_ms), retrieved
 
-    wall_s = time.perf_counter() - t_start
-    # Snapshot exact Redis server CPU seconds right AFTER the timed query loop
-    _, _, cpu_after_s = get_redis_stats(r)
 
-    qps = len(q_vecs) / wall_s
-    active_cpu_pct = ((cpu_after_s - cpu_before_s) / max(wall_s, 1e-6)) * 100.0
+def run_postfilter(r, q_vecs, mask: np.ndarray):
+    """Fetch unfiltered top-K_OVER from Redis, then filter by metadata mask in Python."""
+    k_fetch = K if mask is None else POSTFILTER_K_OVER
+    ef_fetch = max(DEFAULT_EF_RUNTIME, k_fetch)
+    query_str = f"*=>[KNN {k_fetch} @{VECTOR_FIELD} $vec EF_RUNTIME {ef_fetch} AS score]"
+    q = Query(query_str).return_fields("score").sort_by("score").paging(0, k_fetch).dialect(2)
 
-    # Still collect Docker RAM & Redis RAM
-    redis_ram_mb, docker_ram_mb, _ = get_docker_and_redis_stats(r)
+    latencies_ms = []
+    retrieved = np.full((len(q_vecs), K), -1, dtype=np.int64)
 
-    return np.array(latencies_ms), retrieved_ids, qps, redis_ram_mb, docker_ram_mb, active_cpu_pct
+    for i, vec in enumerate(q_vecs):
+        t0 = time.perf_counter()
+        res = r.ft(INDEX_NAME).search(q, query_params={"vec": vec.tobytes()})
+        kept = []
+        for doc in res.docs:
+            idx = parse_doc_id(doc.id)
+            if mask is None or mask[idx]:
+                kept.append(idx)
+                if len(kept) == K:
+                    break
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        for j, idx in enumerate(kept):
+            retrieved[i, j] = idx
+
+    return np.array(latencies_ms), retrieved
 
 
 def main():
-    _, q_vecs, _ = load_artifacts(need_passages=False)
     r = get_redis_client()
+    _, q_vecs, meta = load_artifacts(need_passages=False)
 
-    num_docs = int(r.ft(INDEX_NAME).info().get("num_docs", 0))
-    assert num_docs > 0, f"Index '{INDEX_NAME}' is empty! Run load_and_index.py first."
-    print(f"Running midpoint benchmark on '{INDEX_NAME}' ({num_docs:,} passages)...")
+    # Warmup pass so HNSW pages and connection buffers are warm
+    warmup_q = Query(f"*=>[KNN {K} @{VECTOR_FIELD} $vec EF_RUNTIME {DEFAULT_EF_RUNTIME} AS score]").paging(0, K).dialect(2)
+    for vec in q_vecs[:10]:
+        r.ft(INDEX_NAME).search(warmup_q, query_params={"vec": vec.tobytes()})
 
-    summary_rows, per_query_rows = [], []
+    trial_rows = []
+    for strategy in ["pre_filter", "post_filter"]:
+        for filter_name, filter_expr, mask_col in FILTERS:
+            gt = load_ground_truth(filter_name)
+            mask = None if mask_col is None else meta[mask_col].to_numpy(dtype=bool)
 
-    for fname in ["unfiltered", "50pct", "10pct", "1pct"]:
-        gt = load_ground_truth(fname)
-        lats, ret_ids, qps, redis_ram, docker_ram, active_cpu = run_filter_level(r, q_vecs, fname)
-        recall = compute_recall_at_k(ret_ids, gt, k=K)
+            for trial in range(1, NUM_TRIALS + 1):
+                cpu_before = get_redis_cpu_seconds(r)
+                t_start = time.perf_counter()
 
-        for qi, lat in enumerate(lats):
-            per_query_rows.append(
-                {
+                if strategy == "pre_filter":
+                    lat_ms, retrieved = run_prefilter(r, q_vecs, filter_expr)
+                else:
+                    lat_ms, retrieved = run_postfilter(r, q_vecs, mask)
+
+                wall_s = time.perf_counter() - t_start
+                cpu_after = get_redis_cpu_seconds(r)
+                active_cpu_pct = ((cpu_after - cpu_before) / wall_s) * 100.0 if wall_s > 0 else 0.0
+                redis_ram_mb, docker_ram_mb = get_memory_stats(r)
+                recall = compute_recall_at_k(retrieved, gt, K)
+
+                trial_rows.append({
                     "backend": "redis",
                     "dataset": DATASET_SUFFIX,
-                    "filter": fname,
-                    "query_idx": qi,
-                    "latency_ms": round(float(lat), 4),
-                }
-            )
+                    "strategy": strategy,
+                    "filter": filter_name,
+                    "trial": trial,
+                    "p50_ms": float(np.percentile(lat_ms, 50)),
+                    "p95_ms": float(np.percentile(lat_ms, 95)),
+                    "p99_ms": float(np.percentile(lat_ms, 99)),
+                    "qps": len(q_vecs) / wall_s,
+                    "recall_at_10": recall,
+                    "active_cpu_pct": active_cpu_pct,
+                    "redis_ram_mb": redis_ram_mb,
+                    "docker_ram_mb": docker_ram_mb,
+                })
+                print(
+                    f"[{strategy:11s} | {filter_name:10s} | trial {trial}/{NUM_TRIALS}] "
+                    f"p50={np.percentile(lat_ms, 50):.2f}ms  p99={np.percentile(lat_ms, 99):.2f}ms  "
+                    f"QPS={len(q_vecs)/wall_s:.0f}  Recall@10={recall:.4f}"
+                )
 
-        summary_rows.append(
-            {
-                "backend": "redis",
-                "dataset": DATASET_SUFFIX,
-                "filter": fname,
-                "p50_ms": round(float(np.percentile(lats, 50)), 3),
-                "p95_ms": round(float(np.percentile(lats, 95)), 3),
-                "p99_ms": round(float(np.percentile(lats, 99)), 3),
-                "qps": round(qps, 2),
-                "recall_at_10": round(recall, 4),
-                "redis_ram_mb": round(redis_ram, 2),
-                "docker_ram_mb": round(docker_ram, 2),
-                "docker_cpu_pct": round(active_cpu, 2),
-            }
-        )
+    trials_df = pd.DataFrame(trial_rows)
+    summary_df = summarize_trials(
+        trials_df,
+        group_cols=["backend", "dataset", "strategy", "filter"],
+        metric_cols=["p50_ms", "p95_ms", "p99_ms", "qps", "recall_at_10", "active_cpu_pct", "redis_ram_mb", "docker_ram_mb"],
+    )
 
-    sum_df = pd.DataFrame(summary_rows)
-    pq_df = pd.DataFrame(per_query_rows)
-
-    sum_csv = RESULTS_DIR / f"redis_midpoint_summary_{DATASET_SUFFIX}.csv"
-    pq_csv = RESULTS_DIR / f"redis_midpoint_per_query_{DATASET_SUFFIX}.csv"
-    sum_df.to_csv(sum_csv, index=False)
-    pq_df.to_csv(pq_csv, index=False)
-
-    print("\n=== REDIS MIDPOINT BENCHMARK SUMMARY ===")
-    print(sum_df.to_string(index=False))
-    print(f"\nSaved CSVs:\n  - {sum_csv}\n  - {pq_csv}")
+    trials_csv = RESULTS_DIR / f"redis_selectivity_trials_{DATASET_SUFFIX}.csv"
+    summary_csv = RESULTS_DIR / f"redis_selectivity_summary_{DATASET_SUFFIX}.csv"
+    trials_df.to_csv(trials_csv, index=False)
+    summary_df.to_csv(summary_csv, index=False)
+    print(f"\nSaved:\n  {trials_csv}\n  {summary_csv}")
 
 
 if __name__ == "__main__":
