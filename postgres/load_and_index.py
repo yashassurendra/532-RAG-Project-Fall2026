@@ -1,3 +1,10 @@
+"""
+Schema creation and bulk loader for PostgreSQL + pgvector.
+Creates the passages table with metadata columns, batch-inserts all passage
+embeddings and metadata, builds the HNSW inner-product index, and logs build
+time, RAM, and active container CPU% to results/.
+"""
+
 import sys
 import time
 from pathlib import Path
@@ -5,13 +12,16 @@ from pathlib import Path
 import pandas as pd
 from psycopg2.extras import execute_values
 
+# Ensure local postgres_config is imported cleanly regardless of working directory
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from postgres_config import (
     DATASET_SUFFIX,
     INDEX_NAME,
     RESULTS_DIR,
     TABLE_NAME,
+    VECTOR_COLUMN,
     get_postgres_and_docker_stats,
+    get_postgres_cpu_seconds,
     get_postgres_connection,
     load_artifacts,
     vector_literal,
@@ -38,7 +48,7 @@ def create_schema(connection, dim: int) -> None:
                 sel_50pct BOOLEAN NOT NULL,
                 sel_10pct BOOLEAN NOT NULL,
                 sel_1pct BOOLEAN NOT NULL,
-                embedding vector({dim}) NOT NULL
+                {VECTOR_COLUMN} vector({dim}) NOT NULL
             )
             """
         )
@@ -53,11 +63,12 @@ def main():
         create_schema(connection, dim=passages.shape[1])
 
         print(f"[2/3] Bulk loading {len(metadata):,} passages ({DATASET_SUFFIX})...")
+        cpu_before_s = get_postgres_cpu_seconds()
         start = time.perf_counter()
         insert_sql = f"""
             INSERT INTO {TABLE_NAME} (
                 row_idx, doc_id, category, access_group, timestamp,
-                selectivity_bucket, sel_50pct, sel_10pct, sel_1pct, embedding
+                selectivity_bucket, sel_50pct, sel_10pct, sel_1pct, {VECTOR_COLUMN}
             ) VALUES %s
         """
 
@@ -90,14 +101,22 @@ def main():
             cursor.execute(
                 f"""
                 CREATE INDEX {INDEX_NAME} ON {TABLE_NAME}
-                USING hnsw (embedding vector_ip_ops)
+                USING hnsw ({VECTOR_COLUMN} vector_ip_ops)
                 WITH (m = 16, ef_construction = 200)
                 """
             )
         connection.commit()
 
         build_time_s = time.perf_counter() - start
-        postgres_ram_mb, docker_ram_mb, docker_cpu_pct = get_postgres_and_docker_stats(connection)
+        cpu_after_s = get_postgres_cpu_seconds()
+        postgres_ram_mb, docker_ram_mb, _ = get_postgres_and_docker_stats(connection)
+        # Average container CPU% over the whole load + index build (not a single sample)
+        docker_cpu_pct = ((cpu_after_s - cpu_before_s) / max(build_time_s, 1e-6)) * 100.0
+
+        # Refresh planner statistics so filtered queries pick sensible plans
+        with connection.cursor() as cursor:
+            cursor.execute(f"ANALYZE {TABLE_NAME}")
+        connection.commit()
         build_df = pd.DataFrame(
             [
                 {
