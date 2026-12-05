@@ -236,12 +236,11 @@ The benchmark scripts write per-trial CSVs and summary CSVs to `results/`.
 Summary columns use `<metric>_median`, `_iqr`, `_std`, `_min`, and `_max`.
 The canonical single-host files live directly under `results/` with names such
 as `faiss_*_full171k.csv`, `redis_*_full171k.csv`, and
-`postgres_*_full171k.csv`. Separate teammate artifacts under
-`results/faiss/` and `results/postgres/` are retained for provenance but are
-not used in the final tables when the root-level files are present.
-Likewise, `final_efsearch_pareto.png` and
-`final_selectivity_pre_vs_post.png` are earlier alternate plots; the five
-`plot_final.py` outputs embedded above are the canonical final figures.
+`postgres_*_full171k.csv`. Historical checkpoint data, separate teammate runs,
+and alternate plots live under `results/archive/`; they are retained for
+provenance but are not used in the final tables when the root-level files are
+present. The five `plot_final.py` outputs embedded above are the canonical
+final figures.
 
 ## Repository layout
 
@@ -250,7 +249,8 @@ faiss/                       FAISS loaders and final benchmark scripts
 redis/                       Redis Stack loaders and final benchmark scripts
 postgres/                    pgvector loaders and final benchmark scripts
 tests/                       Ground-truth unit tests
-results/                     Midpoint/final CSVs and comparison figures
+results/                     Canonical final CSVs and comparison figures
+results/archive/             Historical checkpoints and separate teammate runs
 docker-compose.yml           Pinned services and resource limits
 verify_and_test_pipeline.py  Dataset, metadata, and exact-GT generator
 plot_midpoint.py             Legacy 100k checkpoint plots
@@ -283,11 +283,12 @@ GROUND_TRUTH.md              Artifact-generation details
 
 ## Historical and alternate FAISS artifacts
 
-The original root-level midpoint CSVs and figures remain under `results/`, and
-`plot_midpoint.py --suffix 100k` can regenerate the checkpoint figures.
-Teammate-produced full-dataset CSVs and figures are preserved separately under
-`results/faiss/`. None of those nested files is mixed into the canonical
-root-level conclusions.
+The original midpoint CSVs and figures live under
+`results/archive/midpoint_100k/`, and `plot_midpoint.py --suffix 100k` can
+regenerate the checkpoint figures there. Teammate-produced full-dataset CSVs
+and figures are preserved under `results/archive/teammate_runs/`, while earlier
+alternate comparison plots are under `results/archive/alternate_plots/`. None
+of these archived files is mixed into the canonical root-level conclusions.
 
 ## AI assistance
 

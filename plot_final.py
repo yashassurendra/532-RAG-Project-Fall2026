@@ -39,14 +39,14 @@ def parse_args() -> argparse.Namespace:
 
 
 def resolve_csv(filename: str, backend: str) -> Path:
-    """Resolve a benchmark CSV from results/, with fallback to results/<backend>/."""
+    """Resolve a canonical CSV, with archived teammate output as a fallback."""
     direct = RESULTS_DIR / filename
     if direct.exists():
         return direct
-    nested = RESULTS_DIR / backend / filename
-    if nested.exists():
-        return nested
-    raise FileNotFoundError(f"Missing result CSV: {direct} (also checked {nested})")
+    archived = RESULTS_DIR / "archive" / "teammate_runs" / backend / filename
+    if archived.exists():
+        return archived
+    raise FileNotFoundError(f"Missing result CSV: {direct} (also checked {archived})")
 
 
 def load_backend_frames(pattern: str) -> pd.DataFrame:

@@ -1,6 +1,6 @@
 """
-Generate all standardized FAISS benchmark plots (3-trial medians ± IQR/2)
-from the summary CSVs in results/faiss/.
+Regenerate the archived teammate FAISS plots (3-trial medians ± IQR/2)
+from the summary CSVs in results/archive/teammate_runs/faiss/.
 """
 
 import sys
@@ -13,12 +13,13 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from faiss_config import (
     DATASET_SUFFIX,
-    RESULTS_DIR,
+    ROOT_DIR,
     HNSW_M,
     HNSW_EF_CONSTRUCTION,
     DEFAULT_EF_SEARCH,
 )
 
+RESULTS_DIR = ROOT_DIR / "results" / "archive" / "teammate_runs" / "faiss"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
