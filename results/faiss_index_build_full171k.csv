@@ -1,0 +1,2 @@
+backend,dataset,num_docs,index_build_s,faiss_ram_mb,docker_ram_mb,docker_cpu_pct
+faiss,full171k,171332,19.375,533.66,0.0,395.8

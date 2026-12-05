@@ -19,11 +19,12 @@ python -m pip install numpy pandas pyarrow psycopg2-binary matplotlib
 From the repository root, run:
 
 ```sh
-python postgres/load_and_index.py
-python postgres/bench_selectivity.py   # pre- vs post-filter at 100/50/10/1% selectivity
-python postgres/bench_ef_sweep.py      # hnsw.ef_search in [10, 25, 50, 100, 200]
-python postgres/bench_cold_warm.py     # fresh-connection first query vs. warm steady state
-python postgres/bench_concurrency.py   # 1/4/8/16/32 concurrent clients
+DATASET_SUFFIX=full171k python postgres/load_and_index.py
+DATASET_SUFFIX=full171k python postgres/bench_selectivity.py   # pre/post-filter at 100/50/10/1%
+DATASET_SUFFIX=full171k python postgres/bench_ef_sweep.py      # ef_search: 10/25/50/100/200
+DATASET_SUFFIX=full171k python postgres/bench_cold_warm.py     # fresh connection vs. warm queries
+DATASET_SUFFIX=full171k python postgres/bench_concurrency.py   # 1/4/8/16/32 clients
+python postgres/bench_scale.py                                # 50k/100k/full171k
 ```
 
 Each benchmark runs `NUM_TRIALS` trials (default 3) and writes
@@ -41,11 +42,12 @@ After running all three backend benchmarks, generate the canonical comparison
 figures from the repository root with:
 
 ```sh
-python plot_midpoint.py --suffix 100k
+python plot_final.py --suffix full171k
 ```
 
-This reads the standardized FAISS, Redis, and PostgreSQL summary and index-build
-CSVs and writes the latency/QPS, Recall@10, and resource figures to `results/`.
+This reads the standardized FAISS, Redis, and PostgreSQL summary CSVs and writes
+the final concurrency, selectivity, scale, cold/warm, and efSearch comparison
+artifacts to `results/`.
 
 `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, and
 `POSTGRES_PASSWORD` configure the connection. `DATASET_SUFFIX` selects the dataset;

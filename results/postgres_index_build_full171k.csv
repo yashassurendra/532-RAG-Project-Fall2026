@@ -1,2 +1,2 @@
 backend,dataset,num_docs,index_build_s,postgres_ram_mb,docker_ram_mb,docker_cpu_pct
-postgres,full171k,171332,254.477,64.67,628.1,223.4
+postgres,full171k,171332,237.079,62.9,229.5,239.43

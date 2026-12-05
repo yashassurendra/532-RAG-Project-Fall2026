@@ -1,11 +1,12 @@
 """
-Shared configuration, FAISS index/path helpers, and metric utilities
+Shared configuration, FAISS index builders, and metric utilities
 for all FAISS final benchmark scripts.
 """
 
 import os
 import re
 from pathlib import Path
+
 import faiss
 import numpy as np
 import pandas as pd
@@ -15,15 +16,23 @@ import psutil
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
 DATA_DIR = ROOT_DIR / "data" / "processed"
-RESULTS_DIR = ROOT_DIR / "results" / "faiss"
+RESULTS_DIR = ROOT_DIR / "results"
 
-# FAISS HNSW and benchmark constants
+# HNSW parameters aligned with Redis Stack and PostgreSQL/pgvector
+K = 10
 HNSW_M = 16
 HNSW_EF_CONSTRUCTION = 200
 DEFAULT_EF_SEARCH = 50
-FAISS_THREADS = int(os.getenv("FAISS_THREADS", "4"))
-K = 10
 NUM_TRIALS = int(os.getenv("NUM_TRIALS", "3"))
+FAISS_THREADS = int(os.getenv("FAISS_THREADS", "4"))
+
+if FAISS_THREADS <= 0:
+    raise ValueError("FAISS_THREADS must be positive")
+
+# Match the four-CPU limits applied to the Redis and PostgreSQL containers.
+faiss.omp_set_num_threads(FAISS_THREADS)
+
+_PROCESS = psutil.Process(os.getpid())
 
 
 def get_dataset_suffix() -> str:
@@ -42,39 +51,47 @@ def get_dataset_suffix() -> str:
 
 
 DATASET_SUFFIX = get_dataset_suffix()
-INDEX_PATH = DATA_DIR / f"faiss_hnsw_{DATASET_SUFFIX}.index"
-
-_PROCESS = psutil.Process(os.getpid())
 
 
-def configure_faiss_threads(threads: int = FAISS_THREADS) -> None:
-    """Pin FAISS OpenMP thread count to match the 4-CPU benchmark budget."""
-    faiss.omp_set_num_threads(threads)
-
-
-def load_artifacts(need_passages: bool = False):
+def load_artifacts(need_passages: bool = False, suffix: str | None = None):
     """Load query vectors, metadata Parquet, and optionally passage vectors."""
+    ds = suffix or DATASET_SUFFIX
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     q_vecs = np.ascontiguousarray(
-        np.load(DATA_DIR / f"queries_{DATASET_SUFFIX}.npy"), dtype=np.float32
+        np.load(DATA_DIR / f"queries_{ds}.npy"), dtype=np.float32
     )
-    meta = pd.read_parquet(DATA_DIR / f"metadata_{DATASET_SUFFIX}.parquet")
+    meta = pd.read_parquet(DATA_DIR / f"metadata_{ds}.parquet")
     p_vecs = (
-        np.ascontiguousarray(
-            np.load(DATA_DIR / f"passages_{DATASET_SUFFIX}.npy"), dtype=np.float32
-        )
+        np.ascontiguousarray(np.load(DATA_DIR / f"passages_{ds}.npy"), dtype=np.float32)
         if need_passages
         else None
     )
     return p_vecs, q_vecs, meta
 
 
-def load_ground_truth(filter_name: str) -> np.ndarray:
+def load_ground_truth(filter_name: str, suffix: str | None = None) -> np.ndarray:
     """Load exact brute-force top-10 row_idx ground truth for a filter level."""
-    return np.load(DATA_DIR / f"gt_top10_{filter_name}_{DATASET_SUFFIX}.npy")
+    ds = suffix or DATASET_SUFFIX
+    return np.load(DATA_DIR / f"gt_top10_{filter_name}_{ds}.npy")
 
 
-def compute_recall_at_k(retrieved: np.ndarray, ground_truth: np.ndarray, k: int = 10) -> float:
+def build_hnsw_index(
+    passages: np.ndarray,
+    m: int = HNSW_M,
+    ef_construction: int = HNSW_EF_CONSTRUCTION,
+    ef_search: int = DEFAULT_EF_SEARCH,
+) -> faiss.IndexHNSWFlat:
+    """Build a FAISS IndexHNSWFlat using Inner Product over normalized vectors."""
+    faiss.omp_set_num_threads(FAISS_THREADS)
+    vecs = np.ascontiguousarray(passages, dtype=np.float32)
+    index = faiss.IndexHNSWFlat(vecs.shape[1], m, faiss.METRIC_INNER_PRODUCT)
+    index.hnsw.efConstruction = ef_construction
+    index.hnsw.efSearch = ef_search
+    index.add(vecs)
+    return index
+
+
+def compute_recall_at_k(retrieved: np.ndarray, ground_truth: np.ndarray, k: int = K) -> float:
     """Compute mean Recall@k across all queries (ignoring padded -1 entries)."""
     recalls = []
     for i in range(len(ground_truth)):
@@ -85,19 +102,14 @@ def compute_recall_at_k(retrieved: np.ndarray, ground_truth: np.ndarray, k: int 
 
 
 def get_process_cpu_seconds() -> float:
-    """Return cumulative current-process CPU time (user + system) in seconds."""
-    cpu = _PROCESS.cpu_times()
-    return float(cpu.user + cpu.system)
+    """Return cumulative user + system CPU time (seconds) for this Python process."""
+    times = _PROCESS.cpu_times()
+    return float(times.user + times.system)
 
 
-def get_process_ram_mb() -> float:
-    """Return current process resident memory (RSS) in MiB."""
-    return _PROCESS.memory_info().rss / (1024.0 * 1024.0)
-
-
-def get_faiss_stats():
-    """Return (rss_ram_mb, cumulative_cpu_seconds) for the FAISS process."""
-    return get_process_ram_mb(), get_process_cpu_seconds()
+def get_process_rss_mb() -> float:
+    """Return current process resident set size (MB)."""
+    return float(_PROCESS.memory_info().rss / (1024.0 * 1024.0))
 
 
 def summarize_trials(df: pd.DataFrame, group_cols: list, metric_cols: list) -> pd.DataFrame:
