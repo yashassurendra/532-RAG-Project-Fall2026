@@ -1,139 +1,146 @@
 import os
+import sys
 import time
+from pathlib import Path
 import psutil
 import numpy as np
 import pandas as pd
-from faiss_backend import FaissBackend
 
-NUM_TRIALS = 3
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SCRIPT_DIR.parent
+sys.path.insert(0, str(SCRIPT_DIR))
 
-def calculate_recall(retrieved_indices, ground_truth_indices):
-    """Calculates how many of the retrieved documents are in the ground truth."""
-    if len(retrieved_indices) == 0:
-        return 0.0
-    hits = len(set(retrieved_indices) & set(ground_truth_indices))
-    return hits / len(ground_truth_indices)
+from faiss_backend import FaissBackend, DEFAULT_EF_SEARCH, POSTFILTER_K_OVER
+
+DATA_DIR = ROOT_DIR / "data" / "processed"
+RESULTS_DIR = ROOT_DIR / "results" / "faiss"
+DATASET_SUFFIX = os.getenv("DATASET_SUFFIX", "full171k")
+NUM_TRIALS = int(os.getenv("NUM_TRIALS", "3"))
+K = 10
+
+FILTERS = [
+    ("unfiltered", None),
+    ("50pct", "sel_50pct"),
+    ("10pct", "sel_10pct"),
+    ("1pct", "sel_1pct"),
+]
+
+
+def compute_recall_at_k(retrieved: np.ndarray, ground_truth: np.ndarray, k: int = K) -> float:
+    recalls = []
+    for i in range(len(ground_truth)):
+        ret_set = {int(x) for x in retrieved[i, :k] if int(x) >= 0}
+        gt_set = {int(x) for x in ground_truth[i, :k]}
+        recalls.append(len(ret_set.intersection(gt_set)) / float(k))
+    return float(np.mean(recalls))
+
+
+def summarize_trials(df: pd.DataFrame, group_cols: list, metric_cols: list) -> pd.DataFrame:
+    rows = []
+    for keys, grp in df.groupby(group_cols, sort=False):
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+        row = dict(zip(group_cols, keys))
+        row["n_trials"] = len(grp)
+        for col in metric_cols:
+            vals = grp[col].to_numpy(dtype=float)
+            row[f"{col}_median"] = float(np.median(vals))
+            row[f"{col}_iqr"] = float(np.percentile(vals, 75) - np.percentile(vals, 25))
+            row[f"{col}_std"] = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+            row[f"{col}_min"] = float(np.min(vals))
+            row[f"{col}_max"] = float(np.max(vals))
+        rows.append(row)
+    return pd.DataFrame(rows)
+
 
 def main():
-    # --- 1. SETUP PATHS & PROCESS MONITOR ---
-    # os.makedirs("metrics", exist_ok=True)
-    os.makedirs("results/faiss", exist_ok=True)
-    
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     process = psutil.Process(os.getpid())
-    base_memory = process.memory_info().rss / (1024 * 1024)  # Convert bytes to MB
-    
-    data_dir = "data/processed/"
-    passages_path = data_dir + "passages_100k.npy"
-    metadata_path = data_dir + "metadata_100k.parquet"
-    queries_path = data_dir + "queries_100k.npy"
-    
-    # results_output_path = "metrics/faiss_benchmark_results.csv"
-    results_output_path = "results/faiss/faiss_benchmark_results.csv"
+    base_mem_mb = process.memory_info().rss / (1024.0 * 1024.0)
 
-    # --- 2. LOAD ENGINE & MEASURE RAM ---
-    print("Starting 3-trial filter selectivity evaluation...")
-    backend = FaissBackend(passages_path, metadata_path)
-    
-    loaded_memory = process.memory_info().rss / (1024 * 1024)
-    index_ram_mb = loaded_memory - base_memory
-    print(f"Index + Metadata RAM Usage: {index_ram_mb:.2f} MB")
-    
-    query_vectors = np.load(queries_path)
-    
-    # --- 3. DEFINE TESTS ---
-    tests = [
-        {"name": "unfiltered", "filter_dict": None, "gt_file": "gt_top10_unfiltered_100k.npy"},
-        {"name": "50pct", "filter_dict": {"sel_50pct": True}, "gt_file": "gt_top10_50pct_100k.npy"},
-        {"name": "10pct", "filter_dict": {"sel_10pct": True}, "gt_file": "gt_top10_10pct_100k.npy"},
-        {"name": "1pct", "filter_dict": {"sel_1pct": True}, "gt_file": "gt_top10_1pct_100k.npy"}
-    ]
+    passages_path = DATA_DIR / f"passages_{DATASET_SUFFIX}.npy"
+    metadata_path = DATA_DIR / f"metadata_{DATASET_SUFFIX}.parquet"
+    queries_path = DATA_DIR / f"queries_{DATASET_SUFFIX}.npy"
 
-    all_results = []
+    print(f"Starting 3-trial FAISS selectivity benchmark ({DATASET_SUFFIX})...")
+    backend = FaissBackend(passages_path, metadata_path, ef_search=DEFAULT_EF_SEARCH)
+    ram_mb = process.memory_info().rss / (1024.0 * 1024.0) - base_mem_mb
+    print(f"FAISS Index + Metadata RAM delta: {ram_mb:.2f} MB")
 
-    # --- 4. RUN 3-TRIAL BENCHMARK LOOP ---
-    for test in tests:
-        print(f"\nRunning test: {test['name']} ({NUM_TRIALS} trials)")
-        ground_truth = np.load(data_dir + test["gt_file"])
+    q_vecs = np.ascontiguousarray(np.load(queries_path), dtype=np.float32)
 
-        # Brief warmup pass
-        for i in range(min(5, len(query_vectors))):
-            _ = backend.search(query_vectors[i], filter_dict=test["filter_dict"], k=10)
+    # Warmup
+    for q in q_vecs[:10]:
+        backend.search_prefilter(q, filter_col=None, k=K)
 
-        trial_recalls = []
-        trial_qps = []
-        trial_p50 = []
-        trial_p95 = []
-        trial_p99 = []
-        trial_cpu = []
+    trial_rows = []
+    for strategy in ["pre_filter", "post_filter"]:
+        for filter_name, filter_col in FILTERS:
+            gt = np.load(DATA_DIR / f"gt_top10_{filter_name}_{DATASET_SUFFIX}.npy")
 
-        for trial in range(1, NUM_TRIALS + 1):
-            latencies = []
-            recalls = []
+            # Warmup for this strategy/filter
+            for q in q_vecs[:10]:
+                if strategy == "pre_filter":
+                    backend.search_prefilter(q, filter_col=filter_col, k=K)
+                else:
+                    backend.search_postfilter(q, filter_col=filter_col, k=K, k_over=POSTFILTER_K_OVER)
 
-            psutil.cpu_percent(interval=None)
+            for trial in range(1, NUM_TRIALS + 1):
+                lat_ms = []
+                retrieved = np.full((len(q_vecs), K), -1, dtype=np.int64)
 
-            for i in range(len(query_vectors)):
-                q_vec = query_vectors[i]
-                gt_indices = ground_truth[i]
+                cpu_before = process.cpu_times()
+                t_start = time.perf_counter()
 
-                start_time = time.perf_counter()
-                retrieved_indices = backend.search(q_vec, filter_dict=test["filter_dict"], k=10)
-                end_time = time.perf_counter()
-                
-                latency_ms = (end_time - start_time) * 1000
-                latencies.append(latency_ms)
-                recalls.append(calculate_recall(retrieved_indices, gt_indices))
+                for i, q in enumerate(q_vecs):
+                    t0 = time.perf_counter()
+                    if strategy == "pre_filter":
+                        ids = backend.search_prefilter(q, filter_col=filter_col, k=K)
+                    else:
+                        ids = backend.search_postfilter(q, filter_col=filter_col, k=K, k_over=POSTFILTER_K_OVER)
+                    lat_ms.append((time.perf_counter() - t0) * 1000.0)
+                    retrieved[i, : len(ids)] = ids[:K]
 
-            cpu_usage = psutil.cpu_percent(interval=None)
+                wall_s = time.perf_counter() - t_start
+                cpu_after = process.cpu_times()
+                cpu_delta = (cpu_after.user + cpu_after.system) - (cpu_before.user + cpu_before.system)
+                active_cpu_pct = (cpu_delta / wall_s) * 100.0 if wall_s > 0 else 0.0
+                recall = compute_recall_at_k(retrieved, gt, K)
 
-            p50 = np.percentile(latencies, 50)
-            p95 = np.percentile(latencies, 95)
-            p99 = np.percentile(latencies, 99)
-            mean_recall = np.mean(recalls)
-            total_time_s = sum(latencies) / 1000
-            qps = len(query_vectors) / total_time_s
+                lat_arr = np.array(lat_ms)
+                trial_rows.append({
+                    "backend": "faiss",
+                    "dataset": DATASET_SUFFIX,
+                    "strategy": strategy,
+                    "filter": filter_name,
+                    "trial": trial,
+                    "p50_ms": float(np.percentile(lat_arr, 50)),
+                    "p95_ms": float(np.percentile(lat_arr, 95)),
+                    "p99_ms": float(np.percentile(lat_arr, 99)),
+                    "qps": len(q_vecs) / wall_s,
+                    "recall_at_10": recall,
+                    "active_cpu_pct": active_cpu_pct,
+                    "index_ram_mb": ram_mb,
+                })
+                print(
+                    f"[{strategy:11s} | {filter_name:10s} | trial {trial}/{NUM_TRIALS}] "
+                    f"p50={np.percentile(lat_arr, 50):.3f}ms  p99={np.percentile(lat_arr, 99):.3f}ms  "
+                    f"QPS={len(q_vecs)/wall_s:.0f}  Recall@10={recall:.4f}"
+                )
 
-            trial_recalls.append(mean_recall)
-            trial_qps.append(qps)
-            trial_p50.append(p50)
-            trial_p95.append(p95)
-            trial_p99.append(p99)
-            trial_cpu.append(cpu_usage)
+    trials_df = pd.DataFrame(trial_rows)
+    summary_df = summarize_trials(
+        trials_df,
+        group_cols=["backend", "dataset", "strategy", "filter"],
+        metric_cols=["p50_ms", "p95_ms", "p99_ms", "qps", "recall_at_10", "active_cpu_pct", "index_ram_mb"],
+    )
 
-        # --- 5. AGGREGATE MEDIANS & SPREAD ---
-        med_recall = float(np.median(trial_recalls))
-        med_qps = float(np.median(trial_qps))
-        std_qps = float(np.std(trial_qps))
-        med_p50 = float(np.median(trial_p50))
-        iqr_p50 = float(np.percentile(trial_p50, 75) - np.percentile(trial_p50, 25))
-        med_p95 = float(np.median(trial_p95))
-        med_p99 = float(np.median(trial_p99))
-        iqr_p99 = float(np.percentile(trial_p99, 75) - np.percentile(trial_p99, 25))
-        med_cpu = float(np.median(trial_cpu))
+    trials_csv = RESULTS_DIR / f"faiss_selectivity_trials_{DATASET_SUFFIX}.csv"
+    summary_csv = RESULTS_DIR / f"faiss_selectivity_summary_{DATASET_SUFFIX}.csv"
+    trials_df.to_csv(trials_csv, index=False)
+    summary_df.to_csv(summary_csv, index=False)
+    print(f"\nSaved:\n  {trials_csv}\n  {summary_csv}")
 
-        print(f"  Recall@10 (median): {med_recall:.2f}")
-        print(f"  QPS (median ± std): {med_qps:.2f} ± {std_qps:.2f}")
-        print(f"  p99 Lat. (med/IQR): {med_p99:.2f} ms (IQR: {iqr_p99:.2f} ms)")
-        print(f"  CPU Usage (median): {med_cpu:.1f}%")
-
-        all_results.append({
-            "test_name": test["name"],
-            "recall_10": med_recall,
-            "qps": med_qps,
-            "qps_std": std_qps,
-            "p50_latency_ms": med_p50,
-            "p50_latency_iqr_ms": iqr_p50,
-            "p95_latency_ms": med_p95,
-            "p99_latency_ms": med_p99,
-            "p99_latency_iqr_ms": iqr_p99,
-            "index_ram_mb": index_ram_mb,
-            "cpu_percent": med_cpu
-        })
-
-    # --- 6. EXPORT RESULTS ---
-    results_df = pd.DataFrame(all_results)
-    results_df.to_csv(results_output_path, index=False)
-    print(f"\nAll done! 3-trial results saved to: {results_output_path}")
 
 if __name__ == "__main__":
     main()
