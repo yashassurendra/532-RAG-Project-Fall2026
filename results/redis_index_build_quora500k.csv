@@ -1,0 +1,2 @@
+backend,dataset,num_docs,index_build_s,redis_ram_mb,docker_ram_mb,docker_cpu_pct
+redis,quora500k,500000,336.765,2324.34,2515.97,93.27

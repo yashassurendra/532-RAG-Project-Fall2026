@@ -1,0 +1,2 @@
+backend,dataset,num_docs,index_build_s,insert_s,hnsw_index_s,postgres_ram_mb,docker_ram_mb,docker_cpu_pct
+postgres,quora500k,500000,597.235,126.281,470.953,109.88,207.0,84.36

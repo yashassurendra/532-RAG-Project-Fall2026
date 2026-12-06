@@ -5,6 +5,7 @@ embeddings and metadata, builds the HNSW inner-product index, and logs build
 time, RAM, and active container CPU% to results/.
 """
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -97,7 +98,16 @@ def main():
                 ))
                 connection.commit()
 
+        insert_s = time.perf_counter() - start
+        index_start = time.perf_counter()
         with connection.cursor() as cursor:
+            # Optional build-memory knobs (unset = server defaults, as in the midpoint run)
+            if os.getenv("PG_MAINTENANCE_WORK_MEM"):
+                cursor.execute(f"SET maintenance_work_mem = '{os.environ['PG_MAINTENANCE_WORK_MEM']}'")
+            if os.getenv("PG_PARALLEL_MAINT_WORKERS"):
+                cursor.execute(
+                    f"SET max_parallel_maintenance_workers = {int(os.environ['PG_PARALLEL_MAINT_WORKERS'])}"
+                )
             cursor.execute(
                 f"""
                 CREATE INDEX {INDEX_NAME} ON {TABLE_NAME}
@@ -108,6 +118,7 @@ def main():
         connection.commit()
 
         build_time_s = time.perf_counter() - start
+        index_s = time.perf_counter() - index_start
         cpu_after_s = get_postgres_cpu_seconds()
         postgres_ram_mb, docker_ram_mb, _ = get_postgres_and_docker_stats(connection)
         # Average container CPU% over the whole load + index build (not a single sample)
@@ -124,6 +135,8 @@ def main():
                     "dataset": DATASET_SUFFIX,
                     "num_docs": len(metadata),
                     "index_build_s": round(build_time_s, 3),
+                    "insert_s": round(insert_s, 3),
+                    "hnsw_index_s": round(index_s, 3),
                     "postgres_ram_mb": round(postgres_ram_mb, 2),
                     "docker_ram_mb": round(docker_ram_mb, 2),
                     "docker_cpu_pct": round(docker_cpu_pct, 2),
