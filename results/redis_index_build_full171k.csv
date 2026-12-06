@@ -1,2 +1,2 @@
 backend,dataset,num_docs,index_build_s,redis_ram_mb,docker_ram_mb,docker_cpu_pct
-redis,full171k,171332,95.762,825.66,800.1,89.33
+redis,full171k,171332,89.795,798.7,891.0,91.35

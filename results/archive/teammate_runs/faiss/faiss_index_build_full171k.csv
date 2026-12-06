@@ -1,0 +1,2 @@
+backend,dataset,num_docs,index_build_s,faiss_ram_mb,process_ram_mb,index_disk_mb,active_cpu_pct
+faiss,full171k,171332,65.56,568.1,658.06,274.55,350.2

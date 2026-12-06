@@ -29,13 +29,19 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def checkpoint_dir(suffix: str) -> Path:
+    """Return the archive directory for a historical midpoint dataset."""
+    return RESULTS_DIR / "archive" / f"midpoint_{suffix}"
+
+
 def load_results(suffix: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    source_dir = checkpoint_dir(suffix)
     summaries = []
     builds = []
     missing = []
     for backend in BACKENDS:
-        summary_path = RESULTS_DIR / f"{backend}_midpoint_summary_{suffix}.csv"
-        build_path = RESULTS_DIR / f"{backend}_index_build_{suffix}.csv"
+        summary_path = source_dir / f"{backend}_midpoint_summary_{suffix}.csv"
+        build_path = source_dir / f"{backend}_index_build_{suffix}.csv"
         if not summary_path.exists():
             missing.append(summary_path.name)
         else:
@@ -53,7 +59,7 @@ def ordered(summary: pd.DataFrame, backend: str) -> pd.DataFrame:
     return summary[summary["backend"] == backend].set_index("filter").reindex(FILTERS)
 
 
-def plot_latency_qps(summary: pd.DataFrame, suffix: str) -> None:
+def plot_latency_qps(summary: pd.DataFrame, suffix: str, output_dir: Path) -> None:
     x = np.arange(len(FILTERS))
     width = 0.24
     fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
@@ -73,11 +79,11 @@ def plot_latency_qps(summary: pd.DataFrame, suffix: str) -> None:
         axis.legend()
     fig.suptitle(f"Midpoint latency and throughput ({suffix})")
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / f"midpoint_latency_qps_{suffix}.png", dpi=220)
+    fig.savefig(output_dir / f"midpoint_latency_qps_{suffix}.png", dpi=220)
     plt.close(fig)
 
 
-def plot_recall(summary: pd.DataFrame, suffix: str) -> None:
+def plot_recall(summary: pd.DataFrame, suffix: str, output_dir: Path) -> None:
     x = np.arange(len(FILTERS))
     width = 0.24
     fig, axis = plt.subplots(figsize=(9, 5.5))
@@ -98,11 +104,13 @@ def plot_recall(summary: pd.DataFrame, suffix: str) -> None:
     axis.grid(axis="y", linestyle="--", alpha=0.4)
     axis.legend()
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / f"midpoint_recall_{suffix}.png", dpi=220)
+    fig.savefig(output_dir / f"midpoint_recall_{suffix}.png", dpi=220)
     plt.close(fig)
 
 
-def plot_resources(summary: pd.DataFrame, builds: pd.DataFrame, suffix: str) -> None:
+def plot_resources(
+    summary: pd.DataFrame, builds: pd.DataFrame, suffix: str, output_dir: Path
+) -> None:
     internal_ram = []
     docker_ram = []
     cpu = []
@@ -135,18 +143,19 @@ def plot_resources(summary: pd.DataFrame, builds: pd.DataFrame, suffix: str) -> 
         axis.grid(axis="y", linestyle="--", alpha=0.4)
     fig.suptitle(f"Midpoint resource comparison ({suffix})")
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / f"midpoint_resources_{suffix}.png", dpi=220)
+    fig.savefig(output_dir / f"midpoint_resources_{suffix}.png", dpi=220)
     plt.close(fig)
 
 
 def main() -> None:
     args = parse_args()
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    output_dir = checkpoint_dir(args.suffix)
+    output_dir.mkdir(parents=True, exist_ok=True)
     summary, builds = load_results(args.suffix)
-    plot_latency_qps(summary, args.suffix)
-    plot_recall(summary, args.suffix)
-    plot_resources(summary, builds, args.suffix)
-    print(f"Saved midpoint comparison figures to {RESULTS_DIR}")
+    plot_latency_qps(summary, args.suffix, output_dir)
+    plot_recall(summary, args.suffix, output_dir)
+    plot_resources(summary, builds, args.suffix, output_dir)
+    print(f"Saved midpoint comparison figures to {output_dir}")
 
 
 if __name__ == "__main__":
