@@ -1,5 +1,7 @@
 # RAG retrieval storage-engine benchmark
 
+**GitHub Repository:** [https://github.com/yashassurendra/532-RAG-Project-Fall2026](https://github.com/yashassurendra/532-RAG-Project-Fall2026.git)
+
 This project evaluates Retrieval-Augmented Generation retrieval as a data
 systems problem. FAISS HNSW, Redis Stack, and PostgreSQL/pgvector search the
 same normalized passage embeddings and synthetic metadata under matched
